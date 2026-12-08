@@ -1,0 +1,3 @@
+[submodule "app"]
+	path = app
+	url = https://github.com/mayur-1997/BLE-integrated-Flutter-iOS-app

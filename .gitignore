@@ -1,0 +1,21 @@
+
+# Amplify generated config (real AWS resource IDs)
+lib/amplifyconfiguration.dart
+amplify/team-provider-info.json
+amplify/#current-cloud-backend/
+
+
+# Flutter / Dart build output
+.dart_tool/
+.packages
+.flutter-plugins
+.flutter-plugins-dependencies
+build/
+.pub-cache/
+.pub/
+
+# IDE and OS files
+.idea/
+.vscode/
+*.iml
+.DS_Store
