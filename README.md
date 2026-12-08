@@ -75,7 +75,7 @@ ios/                                    iOS platform files from the original app
 Clone with the app included:
 
 ```bash
-git clone --recurse-submodules https://github.com/mayur-1997/Edge-to-Cloud-AI-Framework-for-Wearable-Devices.git
+git clone --recurse-submodules https://github.com/mayur-1997/Edge-to-Cloud-Framework-for-Wearable-Devices.git
 ```
 
 ---
