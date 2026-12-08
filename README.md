@@ -1,192 +1,137 @@
-# Edge-to-Cloud Audio Capture and Streaming Framework
+# Edge-to-Cloud Framework for Wearable Devices
 
-A real-time audio capture and streaming system that enables simultaneous connection to multiple ESP32 devices with automatic buffering during connection loss and secure cloud storage via AWS.
+An end-to-end data pipeline for wearable sensors: **ESP32-C3 firmware** buffers short data clips and streams them over **Bluetooth Low Energy (BLE)** to an **iOS app**, which reassembles them and uploads them to **private, per-user AWS S3 storage** behind **Cognito sign-in**. The firmware keeps recording while the phone is away and re-sends unsent clips when it reconnects, so no data is lost during short disconnections.
 
----
-
-## 🚀 Features
-
-- **Multi-Device Support:** Connect to multiple ESP32 BLE devices simultaneously   
-- **Secure Authentication:** AWS Cognito integration with email verification  
-- **Private Cloud Storage:** User-scoped S3 storage with encryption  
-- **Real-Time Monitoring:** Live data transfer with progress tracking  
-
-## 🏗️ Architecture
-
-The system uses a three-tier architecture:
-
-### Layer 1: ESP32 Microcontrollers
-
-- Continuous audio recording (currently simulated; I2S microphone ready)  
-- Circular buffer with 3 slots × 32 KB each  
-- BLE GATT service for data transmission  
-- Automatic buffering when phone disconnects  
-- Resends buffered clips on reconnection  
-
-### Layer 2: Flutter Mobile Application
-
-- BLE scanning and multi-device connection management  
-- Per-device data buffers and state tracking  
-- Protocol parser: header + chunks + end marker  
-- Automatic S3 upload after file reception  
-- AWS Amplify integration for auth and storage  
-
-### Layer 3: AWS Cloud Services
-
-- **Cognito User Pool:** Email-based authentication  
-- **Cognito Identity Pool:** Temporary AWS credentials  
-- **S3 Bucket:** Private user-scoped storage (`us-east-1`)  
-- **Encryption:** At rest and in transit  
+> **Status: working prototype.** The firmware currently generates *simulated* sample data in place of a microphone, to test the BLE transport, buffering and cloud upload end to end. Real I2S microphone capture is the next step (see [Roadmap](#roadmap)).
 
 ---
 
-## 📊 Technical Specifications
+## Architecture
 
-### Core Specs
+```mermaid
+flowchart LR
+    subgraph Edge["ESP32-C3 (one or more devices)"]
+        A[Sample capture<br/>simulated, I2S-ready] --> B[Circular buffer<br/>3 clips, sent flags]
+        B --> C[BLE GATT server<br/>notify, 512-byte chunks]
+    end
+    subgraph Phone["iOS app (Flutter)"]
+        D[Multi-device BLE manager] --> E[Protocol parser<br/>header, chunks, end marker]
+        E --> F[WAV file in temp storage]
+    end
+    subgraph Cloud["AWS (Amplify)"]
+        G[Cognito User Pool<br/>email sign-in] --> H[Cognito Identity Pool<br/>temporary credentials]
+        H --> I[S3 bucket<br/>private/&lbrace;user-id&rbrace;/]
+    end
+    C -- BLE --> D
+    F -- upload --> I
+```
 
-| Component      | Specification                                |
-|---------------|----------------------------------------------|
-| ESP32         | Single-core RISC-V @ 160 MHz, ~400 KB SRAM   |
-| BLE Version   | 4.2, Custom GATT service                     |
-| Audio Format  | WAV, 16 kHz sample rate                      |
-| Buffer Size   | 96 KB total (3 clips × 32 KB)                |
-| Clip Duration | ~1 second per clip                           |
-| BLE Chunk Size| 512 bytes                                    |
-| Transfer Rate | ~10–20 KB/s                                  |
-| Flutter       | 3.x with Dart 3.0+                           |
-| iOS Target    | iOS 12+                                      |
-| Max Devices   | 7–10 simultaneous connections                |
-
-### Performance Metrics
-
-- **End-to-end latency:** ~2–5 seconds (capture to S3)  
-- **BLE connection time:** ~3–5 seconds  
-- **Upload success rate:** >99% with Amplify retry  
-- **Buffer overflow protection:** 3-second disconnection tolerance  
-
----
-
-## 🚦 Getting Started
-
-### Prerequisites
-
-**Hardware**
-
-- ESP32 microcontroller(s)  
-- (Optional) I2S microphone module (e.g., INMP441)  
-- (Optional) SD card module for extended buffering  
-
-**Software**
-
-- Flutter 3.x+  
-- Dart 3.0+  
-- Arduino IDE or PlatformIO  
-- AWS account with Cognito and S3 configured  
-- iOS development environment (Xcode)  
+| Layer | What it does |
+|---|---|
+| **ESP32-C3 firmware** (`ESP32C3/`) | Records clips into a 3-slot circular buffer, tracks a `sent` flag per clip, and sends unsent clips over a custom BLE GATT service whenever a phone is connected. Re-advertises automatically after a disconnect. |
+| **iOS app** (`app/`) | Flutter app that scans for and connects to multiple ESP32 devices, keeps a buffer per device, validates each clip's markers, writes a WAV file and uploads it to S3. Includes sign-up, email verification and sign-in screens. |
+| **AWS backend** (`amplify/`) | Amplify project defining a Cognito User Pool (email sign-in), a Cognito Identity Pool (temporary credentials) and an S3 bucket with per-user private paths. |
 
 ---
 
-## ☁️ AWS Setup
+## BLE transfer protocol
 
-### 1. Create Cognito User Pool
+Each clip is sent as one header, a series of data chunks and an end marker, all as GATT notifications on one characteristic.
 
-- Region: `us-east-1`  
-- Email-based authentication  
-- Password: 8+ characters with basic complexity  
+| Packet | Size | Layout |
+|---|---|---|
+| Header | 16 bytes | `0xFF 0xAA` start marker · clip index (1 B) · reserved (1 B) · clip size (4 B, little-endian) · timestamp in ms (4 B) · unused (4 B) |
+| Data | up to 512 bytes | raw clip bytes, sent in order |
+| End marker | 4 bytes | `0xFF 0xBB 0x00 0x00` |
 
-### 2. Create Cognito Identity Pool
+| Setting | Value |
+|---|---|
+| GATT service UUID | `4fafc201-1fb5-459e-8fcc-c5c9c331914b` |
+| Characteristic UUID | `beb5483e-36e1-4688-b7f5-ea07361b26a8` (read, write, notify) |
+| Device name | `ESP32_Audio_01` (change per device: `_02`, `_03`, ...) |
+| Clip size | 16,000 bytes |
+| Buffer | 3 clips (48 KB) |
+| Chunk size | 512 bytes, 50 ms between notifications |
 
-- Link to the User Pool  
-- Enable authenticated access  
+### Buffering during disconnection
 
-### 3. Create S3 Bucket
+1. The firmware keeps recording into the circular buffer whether or not a phone is connected.
+2. Each finished clip is marked `sent = false`.
+3. While connected, the firmware checks for unsent clips every 2 seconds and sends them in buffer order.
+4. After a clip's end marker is sent, it is marked `sent = true`.
+5. If the phone is away for longer than the buffer holds, the oldest unsent clips are overwritten.
 
-- Private access configuration  
-- Server-side encryption enabled  
-- IAM policy path pattern: `private/{cognito-identity-id}/*`  
+---
 
-4. **Configure IAM Policies**:
-   ```json
-   {
-     "Version": "2012-10-17",
-     "Statement": [
-       {
-         "Effect": "Allow",
-         "Action": [
-           "s3:PutObject",
-           "s3:GetObject",
-           "s3:DeleteObject"
-         ],
-         "Resource": "arn:aws:s3:::your-bucket-name/private/${cognito-identity.amazonaws.com:sub}/*"
-       }
-     ]
-   }
-   ```
+## Repository structure
 
-## 💾 Installation
+```
+ESP32C3/sketch_nov4a/sketch_nov4a.ino   ESP32-C3 firmware (Arduino)
+app/                                    iOS app (Flutter), linked as a submodule
+amplify/                                AWS Amplify backend (Cognito + S3)
+ios/                                    iOS platform files from the original app build
+```
 
-### ESP32 Firmware
+Clone with the app included:
 
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/yourusername/ble-audio-streaming.git
-   cd ble-audio-streaming/esp32
-   ```
+```bash
+git clone --recurse-submodules https://github.com/mayur-1997/Edge-to-Cloud-AI-Framework-for-Wearable-Devices.git
+```
 
-2. Open `sketch_nov4a.ino` in Arduino IDE
+---
 
-3. Install required libraries:
-   - BLE (built-in ESP32 library)
+## Getting started
 
-4. Update configuration if needed (BLE service UUID, buffer settings)
+### Requirements
 
-5. Upload to ESP32 board
+- ESP32-C3 board (any ESP32 with BLE works with small changes)
+- Arduino IDE or PlatformIO with the ESP32 board package
+- Flutter 3.x, Xcode and an iPhone (BLE does not work in the iOS simulator)
+- An AWS account and the Amplify CLI
 
-### Flutter Application
+### 1. Firmware
 
-1. Navigate to the Flutter app directory:
-   ```bash
-   cd ../flutter_app
-   ```
+1. Open `ESP32C3/sketch_nov4a/sketch_nov4a.ino` in the Arduino IDE.
+2. Select your ESP32-C3 board and port.
+3. For more than one device, change the name in `BLEDevice::init("ESP32_Audio_01")`.
+4. Upload, and open the Serial Monitor at 115200 baud to watch clips being recorded and sent.
 
-2. Install dependencies:
-   ```bash
-   flutter pub get
-   ```
+### 2. AWS backend
 
-3. Configure AWS Amplify:
-   - Update `amplifyconfiguration.dart` with your AWS credentials
-   - Add your Cognito User Pool ID
-   - Add your Cognito Identity Pool ID
-   - Add your S3 bucket name
+The real AWS configuration (`amplifyconfiguration.dart`) is **not** in this repo. Create your own:
 
-4. Run the app:
-   ```bash
-   flutter run
-   ```
-## 🔄 Data Flow
+```bash
+cd app
+amplify init          # or: amplify pull, to reuse an existing backend
+amplify add auth      # Cognito, email sign-in
+amplify add storage   # S3, access for authenticated users only
+amplify push          # creates the resources and writes lib/amplifyconfiguration.dart
+```
 
-### Normal Operation (Connected)
+Uploads go to `private/{cognito-identity-id}/` in the bucket, so each user can only read and write their own files. Turn on server-side encryption for the bucket in the S3 console.
 
-1. ESP32 fills buffer slot with audio data (~1 second)
-2. Clip marked with timestamp, size, index, sent=false
-3. ESP32 checks phone connection status (every 2 seconds)
-4. Header transmitted (16 bytes): markers + index + size + timestamp
-5. Audio data transferred in 512-byte chunks via BLE notify
-6. End marker sent (4 bytes): 0xFF 0xBB markers
-7. Flutter app assembles chunks and validates markers
-8. WAV file created in local temp directory
-9. File uploaded to S3: `private/{user-id}/{filename}`
-10. Local temp file deleted, clip marked as sent on ESP32
+### 3. iOS app
 
-### Disconnected Operation (Buffering)
+```bash
+cd app
+flutter pub get
+flutter run           # with an iPhone connected
+```
 
-1. **Connection Lost**: ESP32 continues recording to buffer
-2. **Buffer Management**: 3-clip capacity (newest overwrites oldest unsent)
-3. **Sent Flag Tracking**: Each clip has boolean "sent" flag
-4. **Reconnection**: Phone reconnects to ESP32
-5. **Unsent Detection**: ESP32 scans buffer for sent=false clips
-6. **Transfer Queue**: All unsent clips sent in FIFO order
-7. **Resume**: After buffer cleared, new recordings transmitted live
+Sign up with your email, enter the verification code, then scan for and connect to your ESP32 devices.
 
+---
 
+## Roadmap
+
+- Replace the simulated samples with real I2S microphone capture (e.g., INMP441) at 16 kHz.
+- Measure end-to-end latency, throughput and upload reliability with several devices.
+- Use BLE 5 features (larger MTU, 2M PHY) to raise throughput.
+- Run on-device inference on the ESP32 and send results along with the raw clips.
+
+---
+
+## Contributors
+
+- **Mayur Sanap** ([GitHub](https://github.com/mayur-1997) · [LinkedIn](https://www.linkedin.com/in/mayur-sanap/)): ESP32-C3 firmware, BLE transfer protocol and buffering, AWS Amplify backend, system integration
+- **Nisarg Doshi** ([GitHub](https://github.com/Nisarg20) · [LinkedIn](https://www.linkedin.com/in/ndoshi2/)): iOS app design. The app is developed in [Nisarg20/BLE-integrated-Flutter-iOS-app](https://github.com/Nisarg20/BLE-integrated-Flutter-iOS-app).
